@@ -305,6 +305,8 @@ def main():
     args = p.parse_args()
     wanted = args.models or MODELS
     from huggingface_hub import file_exists
+    from libero.libero import get_assets_path
+    get_assets_path()  # LIBERO's assets, fetched once here: N workers fetching them at once on a fresh pod get rate-limited (429)
     # fine-tuned ones (and their step-<n> branches) appear on the Hub as training finishes
     models = [m for m in wanted if file_exists(runs.repo(m)[0], "model.safetensors", revision=runs.repo(m)[1])]
     if missing := [m for m in wanted if m not in models]:
