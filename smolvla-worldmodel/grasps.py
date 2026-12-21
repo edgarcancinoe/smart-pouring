@@ -3,7 +3,7 @@ hands over to the arm under test; then plain keeps pouring, which labels the gra
 Any later run can then pour from these exact states: no grasp phase, no wasted non-carried trial, every arm pours
 from the identical state, and training can pick grasps by plain's label (e.g. more of those it failed).
 
-Per carried trial -> results/grasps-<bank>/<model>/<unit>.pkl (see save(); "plain": the label), beside pour's
+Per carried trial -> results/grasps-<bank>/<model>/<unit>.pkl (see bank.save(); "plain": the label; bank.py pours from them), beside pour's
 <unit>.json (the whole trial; a unit with a json and no pkl was not carried). The label is one sample: plain's pour
 is random (SmolVLA's noise). Each grasp is reloaded into the env right after, and a fixed chunk
 run from both the in-memory state and the reloaded file: reload_mm (gripper or any droplet, 0 = exact) in the pkl and
@@ -22,15 +22,12 @@ import json
 import os
 import pickle
 
-import mujoco
 import numpy as np
-import torch
 
 import pour  # noqa: F401 (patches evaluate and cheat: pour-only trials, old rules by default); this file patches on top
 import cheat
-import eval_grasp_position as egp
 import evaluate as ev
-import grasp_position as gp
+from bank import load, save  # the state saved and reloaded
 
 BANK = os.environ.get("GRASPS", "bench")  # env var so the workers see it
 TRAIN_SEED = 100_000    # train bank seeds: none of eval (< 30_000), judge, DSRL training (40_000-65_000) or starts (70_000+)
@@ -38,8 +35,6 @@ TRAIN_TRIALS = 900      # train bank trials per plant (~75% carried: ~2,000 gras
 AREA = ((-24.0, 14.0), (27.0, 30.0))  # cm: random mug starts, as dsrl.py (importing it would patch evaluate)
 KEEP_OUT = 4.0          # cm from spots 5-8, the benchmark's unseen spots
 CHECK_STEPS = ev.N_ACTION_STEPS  # actions run from the saved and the reloaded state to compare them
-SPEC = mujoco.mjtState.mjSTATE_INTEGRATION  # everything mj_step reads: qpos, qvel, act, warm start, ctrl, mocap, time...
-EGP_KEYS = ("held", "closing", "width", "start", "obs")  # the grasp memory's per-trial part (not "stats": the model's)
 
 _act, _reset, _run_unit = ev.act, ev.reset, ev.run_unit
 _g = {}  # this process's running trial: the saved grasp and the in-memory check
@@ -58,41 +53,6 @@ def reset(env, spot, rng, jitter=ev.MUG_JITTER):
     if spot == 0:  # evaluate.reset reads the start from SPOTS
         ev.SPOTS[0] = random_start(rng)
     return _reset(env, spot, rng, 0.0 if spot == 0 else jitter)
-
-
-def fields(e):
-    """The Python-side numbers a rewind restores (cheat.snapshot's), by object: env, robot, controller, gripper."""
-    keep = lambda o: {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in vars(o).items()
-                      if isinstance(v, (np.ndarray, int, float, bool, np.generic))}
-    r = e.robots[0]
-    return [keep(o) for o in (e, r, r.controller, r.gripper)]
-
-
-def save(e):
-    """The state now -> dict: MuJoCo's full integration state, the Python-side fields, the grasp memory, the mug's
-    start (pour's carried/on-table read it) and where the gripper and droplets are (for checks)."""
-    m, d = e.sim.model._model, e.sim.data._data
-    mj = np.empty(mujoco.mj_stateSize(m, SPEC))
-    mujoco.mj_getState(m, d, mj, SPEC)
-    return dict(mj=mj, fields=fields(e),
-                egp={k: egp._last[k] for k in EGP_KEYS}, gp=gp.CURRENT.numpy().copy(),
-                mug_start=cheat._run["start"].copy(), step=int(e.timestep),
-                ends=np.r_[e.sim.data.site_xpos[e.robots[0].eef_site_id], e.droplet_positions().ravel()])
-
-
-def load(env, g):
-    """Put a saved grasp into env (from scene(plant), after evaluate.reset for that trial); returns its observation."""
-    e, r = env.env, env.env.robots[0]
-    m, d = e.sim.model._model, e.sim.data._data
-    mujoco.mj_setState(m, d, g["mj"], SPEC)
-    mujoco.mj_forward(m, d)
-    for o, f in zip((e, r, r.controller, r.gripper), g["fields"]):
-        for k, v in f.items():
-            setattr(o, k, v.copy() if isinstance(v, np.ndarray) else v)
-    egp._last.update({k: g["egp"][k] for k in EGP_KEYS})
-    gp.CURRENT = torch.from_numpy(g["gp"].copy())
-    cheat._run.update(start=g["mug_start"].copy(), lifted=False)
-    return g["egp"]["obs"]
 
 
 def run(env, chunk):

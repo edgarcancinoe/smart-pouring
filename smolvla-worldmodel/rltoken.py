@@ -7,7 +7,7 @@ Models") on the pour: SmolVLA stays frozen and proposes its chunk; a small actor
    frames of the judge recordings (the policy's own rollouts, every phase), SmolVLA frozen -> token.pt (+ Hub).
 2. RL (./run rltoken). Pour trials in rounds, as dsrl.py (same random mug starts and seeds, reward, warm-up, W&B, Hub).
    At each pour replan SmolVLA proposes its chunk ã; the actor sees x = (z_rl, state, grasp memory, plant) and ã and
-   outputs the 10 actions to run: ã + a bounded correction (the gripper stays as SmolVLA says). TD3-style: twin
+   outputs the 10 actions to run: ã + a bounded correction (the gripper too when RLT_GRIP is set). TD3-style: twin
    critics, exploration noise around the actor, actor loss -Q + BETA |a - ã|^2 (stay near SmolVLA's proposal). The
    critic also sees the sim (cheat.state), as in dsrl.py; the paper's critic sees only x.
 -> results/rltoken/<model>/: token.pt, <unit>.json + data/<unit>.npz per trial, actor.pt, learner.pt, dsrl.json + .png
@@ -21,6 +21,8 @@ Usage: ./run rltoken-token              the token encoder-decoder -> token.pt (+
        ./run rltoken [--jobs 18]        online RL -> results/rltoken/<model>/
        RLT_RUN=<name> ./run rltoken     a separate run (same token): results/rltoken-<name>/<model>/, Hub worldmodel/rltoken-<name>/
        ./run pour-rltoken [--jobs 18]   the pour benchmark at spots 5-8 with the trained actor (no exploration)
+       BANK=<bank> ...                  either one from the grasp bank's saved grasps (bank.py)
+       RLT_GRIP=2.5 ...                 the actor steers the gripper too (set it for that run's eval as well)
 """
 import json
 import os
@@ -60,6 +62,9 @@ N_A = len(ev.OPEN)
 SCALE = np.r_[0.16, 0.22, 0.18, 0.11, 0.04, 0.05]  # spread (std) of SmolVLA's pour actions per dim (judge recordings), the gripper's out
 DELTA = 0.5             # the correction is at most DELTA x SCALE per action (1.0 let the first run's actor sit at the edge)
 SIGMA = 0.3             # exploration noise while training: SIGMA x SCALE
+GRIP = float(os.environ.get("RLT_GRIP", 0))  # the gripper's scale (0: not steered, every run before the bank's); 2.5 ->
+                        # max correction 1.25, enough to flip SmolVLA's open (-1) to closed; the fingers move 2%/step
+                        # by the command's sign (robosuite), so one noisy step barely moves them
 BETA = 2.0              # actor loss + BETA x sum((a - ã) / SCALE)^2: stay near SmolVLA's chunk (0.1 was ~3 vs Q ~100: no leash;
                         # the first run's actor went to the edge, its critic over-rated it, its pours collapsed)
 TARGET_NOISE, TARGET_CLIP = 0.2, 0.5  # TD3 target smoothing, x SCALE: the critic's target averages over nearby chunks
@@ -78,7 +83,7 @@ HUB_DIR = f"worldmodel/rltoken{'-' + RUN if RUN else ''}/{MODEL}"
 N_OBS, N_PRIV = dsrl.N_OBS, dsrl.N_PRIV
 N_X = TOKEN_WIDTH + N_OBS
 N_REF = C * N_A
-STEER = torch.from_numpy(np.tile(np.r_[SCALE, 0.0], C)).float()  # per action number: its scale, 0 = the gripper (not steered)
+STEER = torch.from_numpy(np.tile(np.r_[SCALE, GRIP], C)).float()  # per action number: its scale (the gripper's: GRIP)
 NORM = torch.from_numpy(np.tile(np.r_[SCALE, 1.0], C)).float()   # divides actions into about unit size
 
 _r = {}  # this process: the token model, the actor (and its file's mtime)
@@ -223,7 +228,7 @@ def token_model(device):
 
 # ------------------------------------------------------------------------------------------------ RL
 class Actor(nn.Module):
-    """x = (z_rl, obs), ã (N_REF,) -> the actions to run: ã + a bounded correction (gripper untouched)."""
+    """x = (z_rl, obs), ã (N_REF,) -> the actions to run: ã + a bounded correction (the gripper only if GRIP)."""
 
     def __init__(self):
         super().__init__()
@@ -387,7 +392,7 @@ def train():
     L = load()
     L["wandb_id"] = L.get("wandb_id") or f"rltoken-{int(time.time())}"  # kept in learner.pt: a resumed run continues the same W&B run
     wb = dict(name=f"rltoken{'-' + RUN if RUN else ''}-{MODEL}", id=L["wandb_id"],
-              config=dict(model=MODEL, rounds=ROUNDS, episodes=dsrl.EPISODES, delta=DELTA, sigma=SIGMA, beta=BETA,
+              config=dict(model=MODEL, rounds=ROUNDS, episodes=dsrl.EPISODES, delta=DELTA, sigma=SIGMA, grip=GRIP, beta=BETA,
                           gamma=GAMMA, utd=UTD, reward_scale=REWARD_SCALE, warmup=WARMUP, batch=BATCH, lr=LR, tau=TAU))
     wb = dsrl.wb_open(L["curve"], **wb)
     dsrl.catch_up(L, update, transitions, scale_inputs, dev)  # a fresh learner beside recorded pours: learn from them first
@@ -431,6 +436,9 @@ if TRAIN:
     cheat.RESULTS = ev.RESULTS = OUT.parent
 elif os.environ.get("RLT") == "eval":  # the pour benchmark (DSRL=eval): its folder names the run, like pour-dsrl's
     cheat.RESULTS = ev.RESULTS = dsrl.ROOT / f"pour-rltoken{'-' + RUN if RUN else ''}{dsrl.pour.tag()}"
+if os.environ.get("BANK") and __name__ in ("__main__", "__mp_main__"):  # pours from saved grasps: bank.py (after the patches above)
+    import bank
+    bank.use()
 
 if __name__ == "__main__":
     if os.environ.get("RLT") == "token":

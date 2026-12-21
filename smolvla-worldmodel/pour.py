@@ -89,5 +89,9 @@ def tag():
 cheat.RESULTS = ev.RESULTS = cheat.RESULTS.parent / f"pour-{cheat.ARM}{tag()}"
 ev.UNITS = [f"{p}-{s}-{t}" for p in ev.PLANTS for s in cheat.SPOTS for t in range(TRIALS)]
 
+if os.environ.get("BANK") and __name__ in ("__main__", "__mp_main__"):  # the run's script (and its spawned workers' copy)
+    import bank
+    bank.use()
+
 if __name__ == "__main__":
     ev.main()
