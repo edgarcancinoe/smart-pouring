@@ -52,6 +52,7 @@ BANK = os.environ.get("BANK", "")  # env var so the workers see it
 ROOT = Path(cheat.__file__).parent / "results"
 HOLD_OUT = 4            # grasps-train: grasps with t % HOLD_OUT == 0 are for evals only, the rest for training
 FAIL_SHARE = 0.5        # training: share of trials started from a grasp plain failed
+GRASP_UNIT = 50         # training units with t % 100 >= this start from scratch: rltoken.py's grasp episodes
 FAIL_POOL = "savable"   # training's failed grasps: "savable" (luck or fixable, needs the triage runs) or "all"
 SPEC = mujoco.mjtState.mjSTATE_INTEGRATION  # everything mj_step reads: qpos, qvel, act, warm start, ctrl, mocap, time...
 EGP_KEYS = ("held", "closing", "width", "start", "obs")  # the grasp memory's per-trial part (not "stats": the model's)
@@ -149,6 +150,8 @@ def choose(unit):
 # ------------------------------------------------------------------------------------------------ evaluate patches
 def reset(env, spot, rng, jitter=ev.MUG_JITTER):
     """The patched-in reset (a clean scene and trial log), then the grasp's state on top."""
+    if _b["grasp"] is None:  # a grasp episode: the patched-in reset's own start
+        return _reset(env, spot, rng, jitter)
     g = pickle.loads((folder() / f"{_b['grasp']}.pkl").read_bytes())
     ev.SPOTS[0] = tuple(g["spot_cm"])  # a spot-0 trial's start: evaluate.reset and the result's spot_cm read it
     _reset(env, spot, rng, jitter)
@@ -167,8 +170,10 @@ def trial(*args, **kwargs):
 
 
 def run_unit(unit, *args, **kwargs):
-    _b["grasp"] = choose(unit)
-    if training():
+    _b["grasp"] = None if training() and int(unit.split("-")[2]) % 100 >= GRASP_UNIT else choose(unit)
+    if training() and _b["grasp"] is None:
+        print(f"  {unit}: grasp episode (random mug start, the actor from the first replan)", flush=True)
+    elif training():
         print(f"  {unit}: from grasp {_b['grasp']} (plain {'watered' if label(_b['grasp'])['watered'] else 'failed'})", flush=True)
     return _run_unit(unit, *args, **kwargs)
 

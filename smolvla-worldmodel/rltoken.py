@@ -23,6 +23,16 @@ Usage: ./run rltoken-token              the token encoder-decoder -> token.pt (+
        ./run pour-rltoken [--jobs 18]   the pour benchmark at spots 5-8 with the trained actor (no exploration)
        BANK=<bank> ...                  either one from the grasp bank's saved grasps (bank.py)
        RLT_GRIP=2.5 ...                 the actor steers the gripper too (set it for that run's eval as well)
+       BANK=<bank> RLT_GRASP=critic|value|full|off ./run rltoken   training also runs grasp episodes (see GRASP)
+       RLT_FROM_START=1 ./run pour-rltoken  the benchmark with the actor acting from the start (grasp and pour)
+
+Grasp episodes (BANK, RLT_GRASP not off; from round GRASP_FROM): a share of each round starts from a random mug start,
+the actor acting from the first replan, and stops at the hand-over. What the hand-over is worth (the grasp's reward):
+  critic (default): RL Token's own critic there (the last transition bootstraps from it, as any other)
+  value: a small value model fit once on the bank's labels (the drops plain netted from each hand-over), frozen
+  full:  no stop: the episode pours on, and the water is the reward (as one long episode)
+The other episodes pour from the bank's hand-overs, as without them.
+shortcut: the grasp episodes' own hand-overs are never poured from in critic/value; pours come from the bank only
 """
 import json
 import os
@@ -62,6 +72,11 @@ N_A = len(ev.OPEN)
 SCALE = np.r_[0.16, 0.22, 0.18, 0.11, 0.04, 0.05]  # spread (std) of SmolVLA's pour actions per dim (judge recordings), the gripper's out
 DELTA = 0.5             # the correction is at most DELTA x SCALE per action (1.0 let the first run's actor sit at the edge)
 SIGMA = 0.3             # exploration noise while training: SIGMA x SCALE
+GRASP = os.environ.get("RLT_GRASP", "critic")  # with BANK: what scores a grasp episode's hand-over (docstring); off: none
+GRASP_FROM = dsrl.WARMUP  # first round with grasp episodes: the critic has seen pours by then
+GRASP_SHARE = 0.5       # share of a round's episodes that are grasp episodes
+FROM_START = os.environ.get("RLT_FROM_START") == "1"  # eval: the actor acts from the first replan (grasp and pour)
+VALUE_STEPS = 2_000     # value: full-batch steps fitting it on the bank's training grasps
 GRIP = float(os.environ.get("RLT_GRIP", 0))  # the gripper's scale (0: not steered, every run before the bank's); 2.5 ->
                         # max correction 1.25, enough to flip SmolVLA's open (-1) to closed; the fingers move 2%/step
                         # by the command's sign (robosuite), so one noisy step barely moves them
@@ -86,7 +101,8 @@ N_REF = C * N_A
 STEER = torch.from_numpy(np.tile(np.r_[SCALE, GRIP], C)).float()  # per action number: its scale (the gripper's: GRIP)
 NORM = torch.from_numpy(np.tile(np.r_[SCALE, 1.0], C)).float()   # divides actions into about unit size
 
-_r = {}  # this process: the token model, the actor (and its file's mtime)
+_r = {}  # this process: the token model, the actor (and its file's mtime), the value model
+bank = None  # bank.py, when BANK is set (imported at the end)
 
 
 # ------------------------------------------------------------------------------------------------ the token
@@ -290,12 +306,20 @@ def pick(model, frame, task, s):
     e = cheat._run["env"].env
     st = e.watering_stats()
     dsrl._w["steps"].append(dict(tok=z.numpy(), obs=o, priv=dsrl.priv(s), ref=ref.numpy(), a=a.numpy(), good=st["target"],
-                                 bad=st["spilled"] + sum(st[p] for p in e.pot_names if p != e.target_pot)))
+                                 bad=st["spilled"] + sum(st[p] for p in e.pot_names if p != e.target_pot),
+                                 grasp=grasp_episode(), vf=value_features(s, cheat.grip(e), task.split()[2])))
     return a.view(C, N_A).numpy()
 
 
+def handed_over(z):
+    """A grasp episode (npz) that stopped at the hand-over (critic / value; full ones pour on)."""
+    return "grasp" in z and bool(z["grasp"][0]) and str(z["ended"]) == "hand-over"
+
+
 def transitions(files):
-    """npz files -> tensors x, priv, ref, a, reward, next x, next priv, next ref, done (one row per replan)."""
+    """npz files -> tensors x, priv, ref, a, reward, next x, next priv, next ref, done (one row per replan).
+    A grasp episode stopped at the hand-over: its last replan (the hand-over) is only the last transition's next state;
+    critic: that transition bootstraps from it; value: it ends there, rewarded by value() of the hand-over."""
     cols = {k: [] for k in ("x", "p", "ref", "a", "r", "x2", "p2", "ref2", "d")}
     nxt = lambda v: np.r_[v[1:], v[-1:]]
     for f in files:
@@ -303,10 +327,17 @@ def transitions(files):
         good, bad = np.r_[z["good"], z["end_good"]], np.r_[z["bad"], z["end_bad"]]
         x = np.c_[z["tok"], z["obs"]]
         n = len(x)
-        cols["x"].append(x), cols["p"].append(z["priv"]), cols["ref"].append(z["ref"]), cols["a"].append(z["a"])
-        cols["r"].append(np.diff(good) - np.diff(bad))
-        cols["x2"].append(nxt(x)), cols["p2"].append(nxt(z["priv"])), cols["ref2"].append(nxt(z["ref"]))
-        cols["d"].append(np.arange(n) == n - 1)
+        row = dict(x=x, p=z["priv"], ref=z["ref"], a=z["a"], r=np.diff(good) - np.diff(bad), x2=nxt(x), p2=nxt(z["priv"]),
+                   ref2=nxt(z["ref"]), d=np.arange(n) == n - 1)
+        if handed_over(z):
+            if n < 2:
+                continue
+            row = {k: v[:n - 1].copy() for k, v in row.items()}
+            row["d"][-1] = GRASP == "value"
+            if GRASP == "value":
+                row["r"][-1] += value(z["vf"][-1:])[0]
+        for k, v in row.items():
+            cols[k].append(v)
     return {k: torch.from_numpy(np.concatenate(v).astype(np.float32)) for k, v in cols.items()}
 
 
@@ -393,12 +424,16 @@ def train():
     L["wandb_id"] = L.get("wandb_id") or f"rltoken-{int(time.time())}"  # kept in learner.pt: a resumed run continues the same W&B run
     wb = dict(name=f"rltoken{'-' + RUN if RUN else ''}-{MODEL}", id=L["wandb_id"],
               config=dict(model=MODEL, rounds=ROUNDS, episodes=dsrl.EPISODES, delta=DELTA, sigma=SIGMA, grip=GRIP, beta=BETA,
+                          grasp=GRASP if grasping() else "off", grasp_from=GRASP_FROM, grasp_share=GRASP_SHARE,
                           gamma=GAMMA, utd=UTD, reward_scale=REWARD_SCALE, warmup=WARMUP, batch=BATCH, lr=LR, tau=TAU))
     wb = dsrl.wb_open(L["curve"], **wb)
     dsrl.catch_up(L, update, transitions, scale_inputs, dev)  # a fresh learner beside recorded pours: learn from them first
     save(L)  # the workers need an actor (fresh: SmolVLA's chunk, plus exploration noise)
     for rnd in range(L["round"], ROUNDS):
-        units = [f"{p}-0-{rnd * 100 + i}" for i in range(dsrl.EPISODES // len(ev.PLANTS)) for p in ev.PLANTS]
+        per = dsrl.EPISODES // len(ev.PLANTS)
+        n_g = round(GRASP_SHARE * per) if grasping() and rnd >= GRASP_FROM else 0
+        units = ([f"{p}-0-{rnd * 100 + i}" for i in range(per - n_g) for p in ev.PLANTS]
+                 + [f"{p}-0-{rnd * 100 + bank.GRASP_UNIT + i}" for i in range(n_g) for p in ev.PLANTS])
         ev.UNITS = units
         ev.main()
         files = sorted((OUT / "data").glob("*.npz"))
@@ -413,9 +448,14 @@ def train():
         t0 = time.time()
         stats = update(L, data, UTD * len(new["r"]), dev, train_actor=rnd >= WARMUP)
         ends = [np.load(f) for f in mine]
+        pours = [z for z in ends if not ("grasp" in z and z["grasp"][0])] or [dict(end_good=np.nan, watered=np.nan)]
+        grasps = [z for z in ends if "grasp" in z and z["grasp"][0]]
+        g = (dict(grasp_episodes=len(grasps), handover=round(float(np.mean([str(z["ended"]) in ("hand-over", "poured", "time", "mug back on the table")
+                                                                          for z in grasps])), 2),
+                  grasp_watered=round(float(np.mean([z["watered"] for z in grasps])), 2)) if grasps else {})
         row = dict(round=rnd, episodes=len(mine), replans=len(new["r"]), all_replans=len(data["r"]),
-                   drops=round(float(np.mean([z["end_good"] for z in ends])), 2),
-                   watered=round(float(np.mean([z["watered"] for z in ends])), 2),
+                   drops=round(float(np.mean([z["end_good"] for z in pours])), 2),
+                   watered=round(float(np.mean([z["watered"] for z in pours])), 2), **g,
                    reward=round(float(new["r"].sum()) / len(mine), 2), **{k: round(v, 4) for k, v in stats.items()},
                    update_s=round(time.time() - t0))
         L["curve"].append(row)
@@ -429,13 +469,74 @@ def train():
     wb.finish()
 
 
+# ------------------------------------------------------------------------------------------------ grasp episodes
+def grasping():
+    """Training runs grasp episodes: from the bank, RLT_GRASP not off."""
+    return TRAIN and bank is not None and GRASP != "off"
+
+
+def grasp_episode():
+    """The running trial is a grasp episode (training: bank.run_unit left it no saved grasp; eval: RLT_FROM_START)."""
+    return (grasping() and bank._b.get("grasp", "") is None) or (not TRAIN and FROM_START)
+
+
+def value_features(s, g, plant):
+    """What the value model reads at a hand-over, from cheat.state() and cheat.grip() (or a log entry holding both):
+    mug mouth vs pot (cm, xyz), tilt, height, finger gap (mm), hand-to-mug (cm), the plant."""
+    return np.r_[s["mouth_cm"], s["tilt"], s["up_cm"], g["gap_mm"], g["hand_mug_cm"], [plant == p for p in ev.PLANTS]].astype(np.float32)
+
+
+def value(vf):
+    """value: hand-over features (n, ...) -> the drops plain nets from there (in_target - in_wrong - spilled), from a
+    small MLP fit once per process on the bank's training grasps' labels (seconds); its fit on the held-out grasps is
+    printed. shortcut: frozen (plain's pour, not the actor's); refit it on the actor's pours if the grasp chases it"""
+    if "value" not in _r:
+        def rows(held_out):
+            X, y = [], []
+            for n in bank.grasps(held_out=held_out):
+                t = bank.label(n)
+                e = next(e for e in t["log"] if e["step"] >= t["carried"])  # the hand-over's replan
+                X.append(value_features(e, e, n.split("-")[0])), y.append(t["in_target"] - t["in_wrong"] - t["spilled"])
+            return torch.from_numpy(np.array(X)), torch.tensor(y, dtype=torch.float32)
+        (X, y), (Xh, yh) = rows(False), rows(True)
+        torch.manual_seed(0)
+        m, s = X.mean(0), X.std(0).clamp(min=1e-3)
+        net = nn.Sequential(nn.Linear(X.shape[1], 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU(), nn.Linear(64, 1))
+        opt = torch.optim.Adam(net.parameters(), 1e-3, weight_decay=1e-4)
+        for _ in range(VALUE_STEPS):
+            loss = F.mse_loss(net((X - m) / s)[:, 0], y)
+            opt.zero_grad(), loss.backward(), opt.step()
+        f = lambda v: net((torch.as_tensor(v, dtype=torch.float32) - m) / s)[:, 0].detach().numpy()
+        ph, w = f(Xh), (yh >= 5).numpy()  # watered: at least half the drops in the target pot (rough)
+        auc = np.mean([a > b for a in ph[w] for b in ph[~w]]) if w.any() and (~w).any() else float("nan")
+        print(f"value model: {len(y)} training grasps; held-out {len(yh)}: corr {np.corrcoef(ph, yh)[0, 1]:.2f}, "
+              f"AUC (drops >= 5) {auc:.2f}", flush=True)
+        _r["value"] = f
+    return _r["value"](vf)
+
+
+_look, _pour_act = cheat.look, ev.act
+
+
+def act(model, frame, task):
+    """pour.act; a grasp episode (critic / value) stops at the hand-over."""
+    chunk = _pour_act(model, frame, task)
+    run = cheat._run
+    if TRAIN and grasp_episode() and GRASP != "full" and "carried" in run and "ended" not in run:
+        run["ended"] = "hand-over"
+        ev.MAX_STEPS = run["env"].env.timestep  # as pour.act: evaluate.trial stops after this step
+    return chunk
+
+
 # at import, so the spawned eval workers get them too: dsrl.py's trial machinery, this file's actor and folders
 cheat.noise_policy = pick
+cheat.look = lambda s: (grasp_episode() and not cheat._run["lifted"]) or _look(s)  # grasp episodes: the actor from the start
+ev.act = act
 dsrl.OUT, dsrl.HUB_DIR = OUT, HUB_DIR  # its trial() saves the replans to OUT/data, its report() uploads OUT
 if TRAIN:
     cheat.RESULTS = ev.RESULTS = OUT.parent
 elif os.environ.get("RLT") == "eval":  # the pour benchmark (DSRL=eval): its folder names the run, like pour-dsrl's
-    cheat.RESULTS = ev.RESULTS = dsrl.ROOT / f"pour-rltoken{'-' + RUN if RUN else ''}{dsrl.pour.tag()}"
+    cheat.RESULTS = ev.RESULTS = dsrl.ROOT / f"pour-rltoken{'-' + RUN if RUN else ''}{dsrl.pour.tag()}{'-fromstart' if FROM_START else ''}"
 if os.environ.get("BANK") and __name__ in ("__main__", "__mp_main__"):  # pours from saved grasps: bank.py (after the patches above)
     import bank
     bank.use()

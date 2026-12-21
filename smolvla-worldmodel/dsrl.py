@@ -272,7 +272,7 @@ def trial(*args, **kwargs):
         (OUT / "data").mkdir(parents=True, exist_ok=True)
         rows = _w["steps"]
         np.savez(OUT / "data" / f"{_w['unit']}.npz", end_good=r["in_target"], end_bad=r["in_wrong"] + r["spilled"],
-                 watered=r["watered"], **{k: np.array([row[k] for row in rows]) for k in rows[0]})
+                 watered=r["watered"], ended=str(r.get("ended")), **{k: np.array([row[k] for row in rows]) for k in rows[0]})
     return r
 
 
