@@ -59,6 +59,7 @@
 #   RLT_RUN=<name> ./run grasp-starts [--jobs 8]  a grasp-only run's grasps from the bank's held-out right-plant starts (SAMPLE=1: with training's noise)
 #   ./run weak-pours [--jobs 8]    RL Token trained on pours from the bank, most where plain is weak (20 rounds); then
 #   ./run weak-pours-test [--jobs 8]  its pours from held-out grasps, next to plain's -> table (RLT_RUN=<name> for another run)
+#   ./run progress [log]           a run at a glance: a line per round, the stage and the time left (newest log, or: ... | tee <log> | ./run progress)
 #   ./run finish-pod               upload the results, then terminate this pod (only stop it if the upload fails)
 #   ./run grasps [--jobs 22]           plain grasps saved at the pour hand-over, labelled by plain's pour (GRASPS=train: random starts) -> results/grasps*/
 #   ./run grasp-views [unit ...]       pictures of saved grasps + where on the mug they hold it -> results/grasp-views/
@@ -133,7 +134,8 @@ case "$cmd" in
   starts-plain) DSRL=starts OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 ARM=plain PYTHONPATH=.:smolvla-finetune:smolvla-memory/grasp-position:smolvla-memory/relative-actions:smolvla-worldmodel MUJOCO_GL=$gl exec $py smolvla-worldmodel/dsrl.py "$@" ;;
   replay-plain) DSRL=replay OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 ARM=plain PYTHONPATH=.:smolvla-finetune:smolvla-memory/grasp-position:smolvla-memory/relative-actions:smolvla-worldmodel MUJOCO_GL=$gl exec $py smolvla-worldmodel/dsrl.py "$@" ;;
   rltoken-token) RLT=token OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 ARM=rltoken PYTHONPATH=.:smolvla-finetune:smolvla-memory/grasp-position:smolvla-memory/relative-actions:smolvla-worldmodel MUJOCO_GL=$gl exec $py smolvla-worldmodel/rltoken.py "$@" ;;
-  rltoken)     OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 ARM=rltoken PYTHONPATH=.:smolvla-finetune:smolvla-memory/grasp-position:smolvla-memory/relative-actions:smolvla-worldmodel MUJOCO_GL=$gl exec $py smolvla-worldmodel/rltoken.py "$@" ;;
+  rltoken)     echo "=== training: ${RLT_ROUNDS:-30} rounds"
+               OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 ARM=rltoken PYTHONPATH=.:smolvla-finetune:smolvla-memory/grasp-position:smolvla-memory/relative-actions:smolvla-worldmodel MUJOCO_GL=$gl exec $py smolvla-worldmodel/rltoken.py "$@" ;;
   pour-rltoken) RLT=eval DSRL=eval OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 ARM=rltoken PYTHONPATH=.:smolvla-finetune:smolvla-memory/grasp-position:smolvla-memory/relative-actions:smolvla-worldmodel MUJOCO_GL=$gl exec $py smolvla-worldmodel/rltoken.py "$@" ;;
   judge-full) OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 ARM=random PYTHONPATH=.:smolvla-finetune:smolvla-memory/grasp-position:smolvla-memory/relative-actions:smolvla-worldmodel MUJOCO_GL=$gl exec $py smolvla-worldmodel/judge_full.py "$@" ;;
   judge-check) PYTHONPATH=.:smolvla-finetune:smolvla-memory/grasp-position:smolvla-memory/relative-actions:smolvla-worldmodel MUJOCO_GL=$gl exec $py smolvla-worldmodel/judge_check.py "$@" ;;
@@ -147,6 +149,7 @@ case "$cmd" in
   grasp-starts) RLT=eval DSRL=eval RLT_GRASP=only RLT_GRIP=${RLT_GRIP:-2.5} RLT_STARTS=${RLT_STARTS:-right} exec "$0" pour-rltoken "$@" ;;
   weak-pours)  BANK=grasps-train BANK_MIX=weak RLT_GRASP=off RLT_GRIP=${RLT_GRIP:-2.5} RLT_ROUNDS=${RLT_ROUNDS:-20} RLT_RUN=${RLT_RUN:-weak-pours} exec "$0" rltoken "$@" ;;
   weak-pours-test) BANK=grasps-train BANK_MIX=weak RLT_GRASP=off RLT_GRIP=${RLT_GRIP:-2.5} RLT_RUN=${RLT_RUN:-weak-pours} "$0" pour-rltoken "$@" && exec "$0" bank-compare ;;
+  progress)    exec $py smolvla-worldmodel/progress.py "$@" ;;
   finish-pod)  id=${RUNPOD_POD_ID:-$(tr '\0' '\n' 2>/dev/null </proc/1/environ | sed -n 's/^RUNPOD_POD_ID=//p')}
                [ -n "$id" ] || { echo "not on a RunPod pod: nothing done"; exit 1; }
                echo "uploading, then terminating pod $id (starts in 60 s, Ctrl-C to cancel)"; sleep 60 || exit 1
@@ -156,5 +159,5 @@ case "$cmd" in
                  echo "upload failed: the pod is stopped, not terminated"; runpodctl pod stop "$id" || runpodctl stop pod "$id"
                fi ;;
   *)         [ -f sim/tools/run ] && . sim/tools/run  # local-only commands, if present (gitignored)
-             sed -n '2,73p' "$0" | sed 's/^# //' ;;
+             sed -n '2,74p' "$0" | sed 's/^# //' ;;
 esac

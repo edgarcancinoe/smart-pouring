@@ -7,7 +7,7 @@
 <p align="center">
   <img src="https://cdn.simpleicons.org/youtube" height="14"> <b><a href="https://www.youtube.com/watch?v=8vDlrYa82Xw">Video</a></b> &nbsp;&nbsp;|&nbsp;&nbsp;
   <img src="https://cdn.simpleicons.org/huggingface" height="14"> <a href="https://huggingface.co/edgarcancinoe/smolvla_water_libero-4s-dart-full-xxl-sd-rel-b64-dagger1">Best model</a> &nbsp;&nbsp;|&nbsp;&nbsp;
-  <img src="https://cdn.simpleicons.org/huggingface" height="14"> <a href="https://huggingface.co/collections/edgarcancinoe/smart-pouring-6ad14d90214376f367e0a6f8">Videos, datasets & results</a> &nbsp;&nbsp;|&nbsp;&nbsp;
+  <img src="https://cdn.simpleicons.org/huggingface" height="14"> <a href="https://huggingface.co/collections/edgarcancinoe/smart-pouring-6ad14d90214376f367e0a6f8">Models & datasets</a> &nbsp;&nbsp;|&nbsp;&nbsp;
   <img src="https://cdn.jsdelivr.net/npm/lucide-static@0.400.0/icons/bar-chart-3.svg" height="14"> <a href="https://edgarcancinoe.github.io/projects/smart_pouring/experiments.html">Experiment tracker</a>
 </p>
 
@@ -138,17 +138,19 @@ The policy was still unreliable over the whole execution: small errors or underc
 > - **Fairness:** Every model gets the same trials (`SEED=0`). Headline numbers: 3 seeds = 360 trials.
 
 
-| Method | Grasp | Water | Success | Comments |
-|---|---|---|---|---|
-| SmolVLA on raw replays | 27% / 15% | 0% / 0% | 0% / 0% | *Memorizes* the 4 mug spots|
-| + **Shifted mug** (±3 cm) | 75% / 68% | 42% / 15% | 12% / 0% | Finds the mug, poor recoveries |
-| + **DART** (reach) | 85% / 65% | 60% / 27% | 8% / 0% | *Recovers* on the way to the mug |
-| + **State dropout** (30%) | 90% / <ins>80%</ins> | 67% / 37% | 12% / 0% | Relies on vision: grasps at new spots |
-| + **Grasp memory** | 88% / 77% | 75% / 18% | <ins>43%</ins> / 2% | Puts the mug back at trained spots |
-| + DART (full) | 73% / 65% | 48% / <ins>27%</ins> | 32% / 8% | Better pours at new spots |
-| + **DAgger** | **98%** / **95%** | **82%** / **58%** | **68%** / **35%** | Teacher fixes its own mistakes|
+<table>
+<tr><th rowspan="2">Method</th><th colspan="2">Grasp</th><th colspan="2">Water</th><th colspan="2">Success</th><th rowspan="2">Comments</th></tr>
+<tr><th>Trained</th><th>New</th><th>Trained</th><th>New</th><th>Trained</th><th>New</th></tr>
+<tr><td>SmolVLA on raw replays</td><td align="center">27%</td><td align="center">15%</td><td align="center">0%</td><td align="center">0%</td><td align="center">0%</td><td align="center">0%</td><td><i>Memorizes</i> the 4 mug spots</td></tr>
+<tr><td>+ <b>Shifted mug</b> (±3 cm)</td><td align="center">75%</td><td align="center">68%</td><td align="center">42%</td><td align="center">15%</td><td align="center">12%</td><td align="center">0%</td><td>Finds the mug, poor recoveries</td></tr>
+<tr><td>+ <b>DART</b> (reach)</td><td align="center">85%</td><td align="center">65%</td><td align="center">60%</td><td align="center">27%</td><td align="center">8%</td><td align="center">0%</td><td><i>Recovers</i> on the way to the mug</td></tr>
+<tr><td>+ <b>State dropout</b> (30%)</td><td align="center">90%</td><td align="center"><ins>80%</ins></td><td align="center">67%</td><td align="center">37%</td><td align="center">12%</td><td align="center">0%</td><td>Relies on vision: grasps at new spots</td></tr>
+<tr><td>+ <b>Grasp memory</b></td><td align="center">88%</td><td align="center">77%</td><td align="center">75%</td><td align="center">18%</td><td align="center"><ins>43%</ins></td><td align="center">2%</td><td>Puts the mug back at trained spots</td></tr>
+<tr><td>+ DART (full)</td><td align="center">73%</td><td align="center">65%</td><td align="center">48%</td><td align="center"><ins>27%</ins></td><td align="center">32%</td><td align="center">8%</td><td>Better pours at new spots</td></tr>
+<tr><td>+ <b>DAgger</b></td><td align="center"><b>98%</b></td><td align="center"><b>95%</b></td><td align="center"><b>82%</b></td><td align="center"><b>58%</b></td><td align="center"><b>68%</b></td><td align="center"><b>35%</b></td><td>Teacher fixes its own mistakes</td></tr>
+</table>
 
-<sub>In / out of distribution (trained / new mug spots), 60 trials each. Inference every 10 control steps. 60s per trial. Untuned SmolVLA-LIBERO: 0% success.</sub>
+<sub>Trained / new mug spots, 60 trials each. Inference every 10 control steps. 60s per trial. Untuned SmolVLA-LIBERO: 0% success.</sub>
 
 ### Final evaluation 
 > SmolVLA + Shifted Dataset + Relative Pick-Up Position + DART + State Dropout + DAgger
@@ -204,6 +206,19 @@ How strict is "put back"? Success counts the mug as put back within **3 cm** of 
 
 ![Ten successful rollouts of the best policy from trained and new mug spots, and five typical failures](docs/media/rollouts.gif)
 
+## 4. Improving the pour with RL
+
+At new spots, the robot still misses the plant about 4 times in 10 once it holds the mug.
+
+I discovered that carrying the mug far to the left, or to the right, makes the pour more prone to error. So I studied those cases: I froze SmolVLA and trained a small RL agent on top (**[RL Token](https://arxiv.org/abs/2604.23073)**, from Physical Intelligence), mostly on them.
+
+![Top view of the table with the mug starts grouped by where the pot is, and the share of plants watered with and without RL Token for each group](docs/media/rl_token.png)
+
+<sub>331 paired pours: both start from the same saved grasps, none used in RL training. Far to the left: over 40 cm; to the right: over 8 cm. The test has extra pours from these two groups on purpose. Pour only, not the whole task.</sub>
+
+- **Pour only improvement on never trained mug positions:** 67% → **73%** (p = 0.02).
+- **The bigger limit is the data:** the demos start from only 4 mug spots, and watering drops from 79% there to 56% at new ones.
+
 ## Thoughts on improving:
 Recovery data mattered most. DAgger gave the biggest single jump to end-to-end success, and new-spot success doubled (improved generalization). The experiments also point to cheaper gains:
 
@@ -211,7 +226,7 @@ Recovery data mattered most. DAgger gave the biggest single jump to end-to-end s
 - Larger batches: batch 64 beat 32.
 - Longer training: 20k steps beat 15k.
 
-Next steps: **record demos across the whole table instead of 4 fixed spots** (new spots are the weakest), run **more DAgger rounds** (one round took success from 31% to 50% and put-back success is sensitive to placement precision); and **tune the training settings** (larger batch sizes seemed to improve performance).
+Next steps: **record demos across the whole table instead of 4 fixed spots** (new spots are the weakest), **collect DAgger corrections there too** (a second round from the same 4 spots showed no gain) and **tune the training settings** (larger batch sizes seemed to improve performance).
 
 ## Run it
 
@@ -229,7 +244,7 @@ uv sync
 | Compare | `./run compare` | Mac |
 | Watch a policy | `./run eval-watch` | Mac |
 
-The raw phone videos, processed datasets and every model are on the [Hub](https://huggingface.co/edgarcancinoe).
+The processed datasets and every model are on the [Hub](https://huggingface.co/edgarcancinoe).
 
 ## Repo map
 
