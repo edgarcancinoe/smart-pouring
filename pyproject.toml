@@ -1,5 +1,5 @@
 [project]
-name = "humanoid-challenge"
+name = "smart-pouring"
 version = "0.1.0"
 description = "Phone videos of my hands -> MuJoCo -> SmolVLA fine-tune"
 requires-python = ">=3.12,<3.13"

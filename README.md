@@ -1,4 +1,4 @@
-# Smart Pouring: teaching a robot to water plants from 48 phone videos of my hands
+# Smart Pouring: Imitation learning from retargeted motion with DAgger and RL Post training
 
 <p align="center"><b>How far can a handful of phone videos take a robot? And how do we make a VLA remember past information?</b></p>
 
