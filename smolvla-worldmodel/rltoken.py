@@ -25,6 +25,7 @@ Usage: ./run rltoken-token              the token encoder-decoder -> token.pt (+
        RLT_GRIP=2.5 ...                 the actor steers the gripper too (set it for that run's eval as well)
        BANK=<bank> RLT_GRASP=critic|value|full|off ./run rltoken   training also runs grasp episodes (see GRASP)
        RLT_FROM_START=1 ./run pour-rltoken  the benchmark with the actor acting from the start (grasp and pour)
+       ./run weak-pours, then ./run weak-pours-test     pours only, most from the bank's starts plain is weak on (bank.py, BANK_MIX)
        RLT_GRASP=only RLT_GRIP=2.5 ./run rltoken        grasp only, no bank (set both for its eval as well)
        RLT_GRASP=only RLT_GRIP=2.5 ./run pour-rltoken   the benchmark: the actor grasps, plain SmolVLA pours
        RLT_RUN=<name> ./run grasp-starts   that actor's grasps from grasps-train's held-out right-plant starts (plain's
@@ -311,7 +312,7 @@ def pick(model, frame, task, s):
     x = torch.cat([z, torch.from_numpy(o)])
     with torch.no_grad():
         a = actor()(x[None], ref[None])[0]
-    if TRAIN:
+    if TRAIN or dsrl.SAMPLE:  # SAMPLE=1: a test with training's noise
         a = a + SIGMA * STEER * torch.randn(N_REF)
     e = cheat._run["env"].env
     st = e.watering_stats()
@@ -428,6 +429,7 @@ def scale_inputs(L, data):
 
 def train():
     """ROUNDS x (EPISODES pour trials with the current actor, then UTD TD3 steps per new replan)."""
+    assert bank is None or not bank.MIX or GRASP == "off", "BANK_MIX trains pours only: set RLT_GRASP=off"
     assert GRASP != "only" or bank is None, "RLT_GRASP=only starts every episode before the grasp: run it without BANK"
     OUT.mkdir(parents=True, exist_ok=True)
     token_model("cpu")  # fail now, not in every worker, if the token isn't trained yet
@@ -447,6 +449,8 @@ def train():
         units = ([f"{p}-0-{rnd * 100 + i}" for i in range(per - n_g) for p in ev.PLANTS]
                  + [f"{p}-0-{rnd * 100 + bank.GRASP_UNIT + i}" for i in range(n_g) for p in ev.PLANTS]
                  if GRASP != "only" else [f"{p}-0-{rnd * 100 + i}" for p, n in ONLY_EPISODES.items() for i in range(n)])
+        if bank is not None and bank.MIX:  # pours only, most from the starts plain is weak on
+            units = bank.mix_units(rnd)
         ev.UNITS = units
         ev.main()
         files = sorted((OUT / "data").glob("*.npz"))
@@ -469,6 +473,9 @@ def train():
         if GRASP == "only":  # hand-overs per plant
             g |= {f"held_{p}": round(float(np.mean([str(np.load(f)["ended"]) == "hand-over" for f in mine if f.stem.startswith(p)] or [np.nan])), 2)
                   for p in ev.PLANTS}
+        if bank is not None and bank.MIX:  # watered per group
+            g |= {f"watered_{k}": round(float(np.mean([z["watered"] for f, z in zip(mine, ends) if bank.unit_group(f.stem) == k] or [np.nan])), 2)
+                  for k in bank.GROUPS}
         row = dict(round=rnd, episodes=len(mine), replans=len(new["r"]), all_replans=len(data["r"]),
                    drops=round(float(np.mean([z["end_good"] for z in pours])), 2),
                    watered=round(float(np.mean([z["watered"] for z in pours])), 2), **g,
@@ -564,7 +571,7 @@ if STARTS and not TRAIN:  # grasps.py's train bank: the same starts and seeds, s
     ev.reset, ev.HIT = dsrl.reset, "lifted"
     ev.trial_seed = lambda plant, spot, t: 100_000 + 10_000 * ev.PLANTS.index(plant) + t  # grasps.TRAIN_SEED
     ev.UNITS = [f"{p}-0-{t}" for t in range(0, 900, 4) for p in STARTS]  # held out: t % 4 == 0 (bank.HOLD_OUT)
-    cheat.RESULTS = ev.RESULTS = dsrl.ROOT / f"starts-rltoken{'-' + RUN if RUN else ''}"
+    cheat.RESULTS = ev.RESULTS = dsrl.ROOT / f"starts-rltoken{'-' + RUN if RUN else ''}{'-sampled' if dsrl.SAMPLE else ''}"
 if os.environ.get("BANK") and __name__ in ("__main__", "__mp_main__"):  # pours from saved grasps: bank.py (after the patches above)
     import bank
     bank.use()

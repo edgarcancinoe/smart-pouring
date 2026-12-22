@@ -10,6 +10,9 @@ label (its own pour from there) came from. Set BANK=<bank folder> on a pour run:
   train (rltoken): every round's trials start from grasps of grasps-train's other three quarters, of the trial's
         plant, a share FAIL_SHARE of them grasps plain failed (~25% of the bank): more practice where plain goes wrong.
         With the triage run (FAIL_POOL = "savable"), only failed grasps that are luck or fixable: no practice on lost ones.
+  BANK_MIX=weak (rltoken, pour-rltoken): most trials start where plain pours worst, by how far the mug must travel to
+        the pot (group()): each training round draws MIX_EPISODES grasps per group and plant; the eval pours from every
+        held-out weak grasp and a third of the others. bank-compare splits RL Token's runs by group.
   VIDEO="<grasp> <grasp> ..." (pour-plain, pour, pour-rltoken): only these grasps, each filmed
         -> bank-<bank>-videos-<arm>/<model>/videos/<grasp>.mp4 (scene camera | wrist camera).
   ./run bank-compare: every bank-* run paired with plain's labels: watered over all grasps (the headline), and split
@@ -53,6 +56,9 @@ ROOT = Path(cheat.__file__).parent / "results"
 HOLD_OUT = 4            # grasps-train: grasps with t % HOLD_OUT == 0 are for evals only, the rest for training
 FAIL_SHARE = 0.5        # training: share of trials started from a grasp plain failed
 GRASP_UNIT = 50         # training units with t % 100 >= this start from scratch: rltoken.py's grasp episodes
+MIX = os.environ.get("BANK_MIX") == "weak"
+GROUPS = ("rightward", "far_left", "rest")  # plain waters 57%, 74%, 87% of these hand-overs
+MIX_EPISODES = dict(rightward=dict(middle=4, right=8), far_left=dict(left=6), rest=dict(left=2, middle=2, right=2))  # per round
 FAIL_POOL = "savable"   # training's failed grasps: "savable" (luck or fixable, needs the triage runs) or "all"
 SPEC = mujoco.mjtState.mjSTATE_INTEGRATION  # everything mj_step reads: qpos, qvel, act, warm start, ctrl, mocap, time...
 EGP_KEYS = ("held", "closing", "width", "start", "obs")  # the grasp memory's per-trial part (not "stats": the model's)
@@ -114,6 +120,21 @@ def label(name, bank=None):
     return json.loads((folder(bank) / f"{name}.json").read_text())["trials"][0]
 
 
+def group(name, bank=None):
+    """A grasp's group: the mug must go > 8 cm to the right to its pot, > 40 cm to the left, or neither."""
+    go = ev.episodes.SETUP["pots"][name.split("-")[0]][0] - json.loads((folder(bank) / f"{name}.json").read_text())["spot_cm"][0]
+    return "rightward" if go > 8 else "far_left" if go < -40 else "rest"
+
+
+def mix_units(rnd):
+    """BANK_MIX: a training round's units; t % 100 // 10 is the group (all below GRASP_UNIT: pours)."""
+    return [f"{p}-0-{rnd * 100 + 10 * k + i}" for k, g in enumerate(GROUPS) for p, n in MIX_EPISODES[g].items() for i in range(n)]
+
+
+def unit_group(unit):
+    return GROUPS[int(unit.split("-")[2]) % 100 // 10]
+
+
 def triage(bank="grasps-train"):
     """{grasp: "luck" / "fixable" / "lost"} for the failed training grasps both FAILED=1 runs poured from."""
     runs = [ROOT / f"bank-{bank}-failed-{arm}" / cheat.MODEL for arm in ("plain", "cheat")]
@@ -130,7 +151,7 @@ def training():
 
 def choose(unit):
     """The grasp a trial starts from. Eval: the unit is the grasp. Training: drawn for this unit (the same draw when a
-    run resumes) from the training grasps of its plant, a failed one with probability FAIL_SHARE."""
+    run resumes) from the training grasps of its plant (BANK_MIX: and group), a failed one with probability FAIL_SHARE."""
     if not training():
         return unit
     if "pools" not in _b:
@@ -139,11 +160,11 @@ def choose(unit):
         for n in grasps(held_out=False):
             watered = bool(label(n)["watered"])
             if watered or t is None or t.get(n) in ("luck", "fixable"):  # a failed grasp the triage skipped is left out too
-                pools.setdefault((n.split("-")[0], watered), []).append(n)
+                pools.setdefault((n.split("-")[0], *([group(n)] if MIX else []), watered), []).append(n)
         _b["pools"] = pools
-        print("training grasps (plant, plain watered): " + ", ".join(f"{k}: {len(v)}" for k, v in sorted(pools.items())), flush=True)
+        print(f"training grasps (plant, {'group, ' if MIX else ''}plain watered): " + ", ".join(f"{k}: {len(v)}" for k, v in sorted(pools.items())), flush=True)
     rng = np.random.default_rng(zlib.crc32(unit.encode()))
-    pool = _b["pools"][(unit.split("-")[0], bool(rng.random() >= FAIL_SHARE))]
+    pool = _b["pools"][(unit.split("-")[0], *([unit_group(unit)] if MIX else []), bool(rng.random() >= FAIL_SHARE))]
     return pool[rng.integers(len(pool))]
 
 
@@ -189,6 +210,8 @@ def use():
         failed, video, probe = bool(os.environ.get("FAILED")), os.environ.get("VIDEO", "").split(), bool(os.environ.get("PROBE"))
         ev.UNITS = (video if video else [n for n in grasps(held_out=False) if not label(n)["watered"]] if failed
                     else grasps(held_out=True if BANK == "grasps-train" else None))
+        if MIX and not (video or failed or probe):
+            ev.UNITS = [n for n in ev.UNITS if group(n) != "rest" or int(n.split("-")[2]) % (3 * HOLD_OUT) == 0]
         assert set(ev.UNITS) <= set(grasps()), f"not in the bank: {sorted(set(ev.UNITS) - set(grasps()))}"
         run = os.environ.get("RLT_RUN", "") if cheat.ARM == "rltoken" else ""
         part = "-probe" if probe else "-videos" if video else "-failed" if failed else ""
@@ -239,6 +262,13 @@ def compare():
         pct = lambda k, n: f"{k}/{n} {k / max(n, 1):.0%}"
         print(f"{d.name:44} {r['n']:6d} {r['arm'] / r['n']:9.0%} {r['plain'] / r['n']:9.0%} {r['fixed']:5d}/{r['broke']:<5d} "
               f"{r['p']:5.2f}  {pct(*r['fixed_of']):>15} {pct(*r['kept_of']):>16}  {r['drops'][0]:.2f}/{r['drops'][1]:.2f}")
+        if "-rltoken" in d.name and bank == "grasps-train":
+            by = {f.stem: group(f.stem, bank) for f in sorted((ROOT / d.name / cheat.MODEL).glob("*.json"))}
+            for g in ("weak", *GROUPS):  # weak: the first two together
+                q = [x for x, k in zip(p, by.values()) if k == g or g == "weak" and k != "rest"]
+                if q:
+                    r = row(q)
+                    print(f"    {g:40} {r['n']:6d} {r['arm'] / r['n']:9.0%} {r['plain'] / r['n']:9.0%} {r['fixed']:5d}/{r['broke']:<5d} {r['p']:5.2f}")
     print("arm/plain: share watered, over the same grasps (plain: its label). fixed: the arm watered where plain's label "
           "didn't; compare with bank-<bank>-plain's own fixed (luck), not with 0.")
     for d in sorted(ROOT.glob("bank-*-probe-*")):
