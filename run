@@ -56,6 +56,8 @@
 #   ./run rltoken-token            RL Token: the token encoder-decoder on SmolVLA's prefix (judge frames) -> token.pt + Hub
 #   ./run rltoken     [--jobs 18]  RL Token: online actor-critic refining SmolVLA's chunk, in rounds -> results/rltoken/
 #   ./run pour-rltoken [--jobs 30] the pour-only benchmark with the trained RL Token actor -> results/pour-rltoken/
+#   RLT_RUN=<name> ./run grasp-starts [--jobs 8]  a grasp-only run's grasps from the bank's held-out right-plant starts
+#   ./run finish-pod               upload the results, then terminate this pod (only stop it if the upload fails)
 #   ./run grasps [--jobs 22]           plain grasps saved at the pour hand-over, labelled by plain's pour (GRASPS=train: random starts) -> results/grasps*/
 #   ./run grasp-views [unit ...]       pictures of saved grasps + where on the mug they hold it -> results/grasp-views/
 #   BANK=grasps-train ./run pour-plain | pour-rltoken | rltoken [--jobs 12]  pour from the saved grasps (bank.py); ./run bank-compare: vs plain's labels
@@ -140,6 +142,15 @@ case "$cmd" in
   distill-upweight) OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 ARM=cheat PYTHONPATH=.:smolvla-finetune:smolvla-memory/grasp-position:smolvla-memory/relative-actions:smolvla-worldmodel:smolvla-recoveries/DAgger MUJOCO_GL=$gl exec $py smolvla-worldmodel/distill.py --upweight ;;
   pour-distilled) OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 ARM=plain MODEL=libero-4s-dart-full-xxl-sd-rel-b64-dagger1-cheat PYTHONPATH=.:smolvla-finetune:smolvla-memory/grasp-position:smolvla-memory/relative-actions:smolvla-worldmodel MUJOCO_GL=$gl exec $py smolvla-worldmodel/pour.py "$@" ;;
   pour-film)   OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 ARM=plain PYTHONPATH=.:smolvla-finetune:smolvla-memory/grasp-position:smolvla-memory/relative-actions:smolvla-worldmodel MUJOCO_GL=$gl exec $py smolvla-worldmodel/film.py "$@" ;;
+  grasp-starts) RLT=eval DSRL=eval RLT_GRASP=only RLT_GRIP=${RLT_GRIP:-2.5} RLT_STARTS=${RLT_STARTS:-right} exec "$0" pour-rltoken "$@" ;;
+  finish-pod)  id=${RUNPOD_POD_ID:-$(tr '\0' '\n' 2>/dev/null </proc/1/environ | sed -n 's/^RUNPOD_POD_ID=//p')}
+               [ -n "$id" ] || { echo "not on a RunPod pod: nothing done"; exit 1; }
+               echo "uploading, then terminating pod $id (starts in 60 s, Ctrl-C to cancel)"; sleep 60 || exit 1
+               if "$0" upload-results || { sleep 300; "$0" upload-results; } || { sleep 600; "$0" upload-results; }; then
+                 runpodctl pod delete "$id" || runpodctl remove pod "$id" || runpodctl pod stop "$id" || runpodctl stop pod "$id"
+               else
+                 echo "upload failed: the pod is stopped, not terminated"; runpodctl pod stop "$id" || runpodctl stop pod "$id"
+               fi ;;
   *)         [ -f sim/tools/run ] && . sim/tools/run  # local-only commands, if present (gitignored)
-             sed -n '2,69p' "$0" | sed 's/^# //' ;;
+             sed -n '2,71p' "$0" | sed 's/^# //' ;;
 esac

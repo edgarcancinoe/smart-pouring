@@ -27,6 +27,9 @@ Usage: ./run rltoken-token              the token encoder-decoder -> token.pt (+
        RLT_FROM_START=1 ./run pour-rltoken  the benchmark with the actor acting from the start (grasp and pour)
        RLT_GRASP=only RLT_GRIP=2.5 ./run rltoken        grasp only, no bank (set both for its eval as well)
        RLT_GRASP=only RLT_GRIP=2.5 ./run pour-rltoken   the benchmark: the actor grasps, plain SmolVLA pours
+       RLT_RUN=<name> ./run grasp-starts   that actor's grasps from grasps-train's held-out right-plant starts (plain's
+                                        attempts from them are in the bank) -> results/starts-rltoken-<name>/
+       RLT_BETA=0.5 RLT_ROUNDS=20 ...   the leash and the number of rounds; rerun with more rounds to continue a run
 
 Grasp episodes (BANK, RLT_GRASP not off; from round GRASP_FROM): a share of each round starts from a random mug start,
 the actor acting from the first replan, and stops at the hand-over. What the hand-over is worth (the grasp's reward):
@@ -70,7 +73,7 @@ TOKEN_BATCH = 32
 TOKEN_LR = 3e-4
 HELD_OUT = 0.1          # share of the frames kept to measure reconstruction
 # RL
-ROUNDS = 30
+ROUNDS = int(os.environ.get("RLT_ROUNDS", 30))  # a finished run continues when rerun with a higher one
 C = ev.N_ACTION_STEPS   # actions the actor outputs (the ones run before the next replan)
 N_A = len(ev.OPEN)
 SCALE = np.r_[0.16, 0.22, 0.18, 0.11, 0.04, 0.05]  # spread (std) of SmolVLA's pour actions per dim (judge recordings), the gripper's out
@@ -82,11 +85,12 @@ HELD_REWARD = 10.0      # only: what reaching the hand-over is worth, in drops (
 GRASP_FROM = dsrl.WARMUP  # first round with grasp episodes: the critic has seen pours by then
 GRASP_SHARE = 0.5       # share of a round's episodes that are grasp episodes
 FROM_START = os.environ.get("RLT_FROM_START") == "1"  # eval: the actor acts from the first replan (grasp and pour)
+STARTS = os.environ.get("RLT_STARTS", "").split()  # eval: plants whose held-out grasps-train starts are tried, up to the hand-over
 VALUE_STEPS = 2_000     # value: full-batch steps fitting it on the bank's training grasps
 GRIP = float(os.environ.get("RLT_GRIP", 0))  # the gripper's scale (0: not steered, every run before the bank's); 2.5 ->
                         # max correction 1.25, enough to flip SmolVLA's open (-1) to closed; the fingers move 2%/step
                         # by the command's sign (robosuite), so one noisy step barely moves them
-BETA = 2.0              # actor loss + BETA x sum((a - ã) / SCALE)^2: stay near SmolVLA's chunk (0.1 was ~3 vs Q ~100: no leash;
+BETA = float(os.environ.get("RLT_BETA", 2.0))  # actor loss + BETA x sum((a - ã) / SCALE)^2: stay near SmolVLA's chunk (0.1 was ~3 vs Q ~100: no leash;
                         # the first run's actor went to the edge, its critic over-rated it, its pours collapsed)
 TARGET_NOISE, TARGET_CLIP = 0.2, 0.5  # TD3 target smoothing, x SCALE: the critic's target averages over nearby chunks
 GAMMA = 0.95            # per replan
@@ -538,10 +542,10 @@ def look(s):
 
 
 def act(model, frame, task):
-    """pour.act; a grasp episode (critic / value) stops at the hand-over."""
+    """pour.act; a grasp episode (critic / value / only) stops at the hand-over, and so do STARTS' trials."""
     chunk = _pour_act(model, frame, task)
     run = cheat._run
-    if TRAIN and grasp_episode() and GRASP != "full" and "carried" in run and "ended" not in run:
+    if (TRAIN or STARTS) and grasp_episode() and GRASP != "full" and "carried" in run and "ended" not in run:
         run["ended"] = "hand-over"
         ev.MAX_STEPS = run["env"].env.timestep  # as pour.act: evaluate.trial stops after this step
     return chunk
@@ -556,6 +560,11 @@ if TRAIN:
     cheat.RESULTS = ev.RESULTS = OUT.parent
 elif os.environ.get("RLT") == "eval":  # the pour benchmark (DSRL=eval): its folder names the run, like pour-dsrl's
     cheat.RESULTS = ev.RESULTS = dsrl.ROOT / f"pour-rltoken{'-' + RUN if RUN else ''}{dsrl.pour.tag()}{'-fromstart' if FROM_START else ''}"
+if STARTS and not TRAIN:  # grasps.py's train bank: the same starts and seeds, so each trial pairs with plain's there
+    ev.reset, ev.HIT = dsrl.reset, "lifted"
+    ev.trial_seed = lambda plant, spot, t: 100_000 + 10_000 * ev.PLANTS.index(plant) + t  # grasps.TRAIN_SEED
+    ev.UNITS = [f"{p}-0-{t}" for t in range(0, 900, 4) for p in STARTS]  # held out: t % 4 == 0 (bank.HOLD_OUT)
+    cheat.RESULTS = ev.RESULTS = dsrl.ROOT / f"starts-rltoken{'-' + RUN if RUN else ''}"
 if os.environ.get("BANK") and __name__ in ("__main__", "__mp_main__"):  # pours from saved grasps: bank.py (after the patches above)
     import bank
     bank.use()
